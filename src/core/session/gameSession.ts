@@ -1,12 +1,14 @@
 import type { AchievementView } from '../achievements/achievements';
 import { achievementDefs, evaluateAchievements } from '../achievements/achievements';
 import { performAiStep } from '../battle/ai';
+import { bossRushScore } from '../battle/bossRush';
 import type { ActionResult, AttackTarget } from '../battle/cardBattle';
 import { CardBattle } from '../battle/cardBattle';
 import { CardCollection } from '../cards/collection';
 import { ContentRegistry } from '../content/registry';
 import type {
   ArtifactDef,
+  ArtifactEffect,
   ArtifactId,
   ArtifactOffer,
   BossDef,
@@ -15,23 +17,25 @@ import type {
   DialogChoice,
   Effect,
   GameContent,
+  HeroPowerDef,
   LevelId,
   MinigameDef,
+  MinigameId,
   Point,
   QuestDef,
   TradeOffer,
   WorldObjectDef,
 } from '../content/types';
 import type { AnyMinigame } from '../minigames/minigame';
-import { createMinigame } from '../minigames/minigame';
+import { createMinigame, minigameScore } from '../minigames/minigame';
 import type { ProgressEvent } from '../quests/questLog';
 import { QuestLog } from '../quests/questLog';
 import { Emitter } from '../util/emitter';
 import type { Rng } from '../util/rng';
 import { createRng } from '../util/rng';
 import type { MoveInput } from '../world/world';
-import type { SaveData } from './save';
-import { SAVE_VERSION } from './save';
+import type { Difficulty, SaveData } from './save';
+import { DEFAULT_DIFFICULTY, SAVE_VERSION } from './save';
 import { WorldState } from '../world/world';
 
 export interface DialogState {
@@ -53,7 +57,10 @@ export type Mode =
   | { kind: 'world' }
   | { kind: 'dialog'; dialog: DialogState }
   | { kind: 'minigame'; def: MinigameDef; game: AnyMinigame; phase: MinigamePhase; wonBefore: boolean }
-  | { kind: 'battle'; boss: BossDef; battle: CardBattle }
+  /** `bossRush` задан, когда этот бой — часть «Испытания боссов» (см. `enterBossRush`). */
+  | { kind: 'battle'; boss: BossDef; battle: CardBattle; bossRush?: { index: number; total: number } }
+  /** Итог «Испытания боссов»: вне кампании, сюда не попадают награды и достижения. */
+  | { kind: 'bossRushResult'; defeated: number; total: number; elapsedMs: number; score: number }
   /** Выбор одной карты из нескольких (сундук). */
   | { kind: 'reward'; title: string; options: CardId[]; chestKey: string | null; after?: () => void; guaranteed?: CardId[] }
   /** Лавка торговца: можно купить любую из карт за монеты, пока не надоест. */
@@ -95,14 +102,18 @@ export type SessionEvent =
   | { type: 'cardsGranted'; cardIds: CardId[] }
   | { type: 'coinsGranted'; amount: number }
   | { type: 'minigameStarted'; minigameId: string }
-  | { type: 'minigameFinished'; minigameId: string; won: boolean }
+  /** `score` задан только при победе — см. `minigameScore`, меньше значит лучше. */
+  | { type: 'minigameFinished'; minigameId: string; won: boolean; score?: number }
   | { type: 'battleUpdated' }
-  | { type: 'battleFinished'; bossId: string; won: boolean };
+  | { type: 'battleFinished'; bossId: string; won: boolean }
+  | { type: 'bossRushFinished'; defeated: number; total: number; elapsedMs: number; score: number };
 
 export interface SessionOptions {
   seed?: number;
   /** Выбранная при старте колода; по умолчанию — `content.player.starterDeck`. */
   starterDeck?: CardId[];
+  /** Выбрана перед новой игрой; по умолчанию — `DEFAULT_DIFFICULTY`. Не меняется весь плейтрув. */
+  difficulty?: Difficulty;
 }
 
 const SYSTEM_SPEAKER = '';
@@ -112,6 +123,12 @@ const CHEAT_COPIES = 2;
 const MINIGAME_WIN_COINS = 10;
 /** На сколько растёт здоровье боссов за каждый пройденный цикл New Game+. */
 const NEW_GAME_PLUS_BOSS_HEALTH_STEP = 0.25;
+/** Множитель здоровья боссов от сложности — складывается с шагом New Game+, а не заменяет его. */
+const DIFFICULTY_BOSS_HEALTH_MULT: Record<Difficulty, number> = { easy: 0.8, normal: 1, hard: 1.25 };
+/** Поправка к стартовому здоровью героя от сложности — складывается с бонусом артефакта. */
+const DIFFICULTY_HERO_HEALTH_DELTA: Record<Difficulty, number> = { easy: 4, normal: 0, hard: -4 };
+/** Сколько артефактов можно экипировать одновременно. */
+const ARTIFACT_SLOTS = 2;
 /** Ограничение шага, чтобы после «подвисшей» вкладки персонаж не пролетал сквозь стены. */
 const MAX_STEP_MS = 50;
 
@@ -154,12 +171,16 @@ export class GameSession {
   private readonly metBosses = new Set<string>();
   /** Найденные (купленные) артефакты — экипировка вне боя, не карты. */
   private readonly ownedArtifacts = new Set<string>();
-  /** Экипирован максимум один артефакт за раз; действует на героя весь следующий бой. */
-  private equippedArtifactId: ArtifactId | null = null;
+  /** Экипировано не больше `ARTIFACT_SLOTS` артефактов разом; действуют на героя весь следующий бой. */
+  private readonly equippedArtifactIds = new Set<ArtifactId>();
   /** Свободные флаги истории — обычно следствие выбора в ветвящемся диалоге; сбрасываются New Game+. */
   private readonly flags = new Set<string>();
   /** Репутация — растёт и падает от мелких поступков; сбрасывается New Game+. */
   private reputationScore = 0;
+  /** Текущий забег «Испытания боссов», или null — вне кампании, не сохраняется. */
+  private bossRush: { bosses: readonly BossDef[]; index: number; startedAt: number } | null = null;
+  /** Выбрана перед новой игрой, не меняется весь плейтрув — независимо от цикла New Game+. */
+  private readonly difficulty: Difficulty;
 
   constructor(content: GameContent, options: SessionOptions = {}) {
     this.content = new ContentRegistry(content);
@@ -167,6 +188,7 @@ export class GameSession {
     this.world = new WorldState(this.content, content.player.startLevel);
     this.quests = new QuestLog(this.content.quest);
     this.cards = new CardCollection(content.deckRules, options.starterDeck ?? content.player.starterDeck);
+    this.difficulty = options.difficulty ?? DEFAULT_DIFFICULTY;
     this.syncDoors();
     this.showLevelScene(content.player.startLevel);
   }
@@ -185,7 +207,7 @@ export class GameSession {
    * (уровень, квест, карта), молча отбрасывается — старое сохранение не ломает игру.
    */
   static restore(content: GameContent, save: SaveData, options: SessionOptions = {}): GameSession {
-    const session = new GameSession(content, options);
+    const session = new GameSession(content, { ...options, difficulty: save.difficulty });
     const has = (table: Record<string, unknown>, id: string): boolean => Object.hasOwn(table, id);
 
     if (has(content.levels, save.levelId)) {
@@ -207,8 +229,8 @@ export class GameSession {
     for (const id of save.unlockedAchievements) session.unlockedAchievements.add(id);
     for (const id of save.metBosses) if (has(content.bosses, id)) session.metBosses.add(id);
     for (const id of save.ownedArtifacts) if (has(content.artifacts, id)) session.ownedArtifacts.add(id);
-    if (save.equippedArtifactId && session.ownedArtifacts.has(save.equippedArtifactId)) {
-      session.equippedArtifactId = save.equippedArtifactId;
+    for (const id of save.equippedArtifactIds.slice(0, ARTIFACT_SLOTS)) {
+      if (session.ownedArtifacts.has(id)) session.equippedArtifactIds.add(id);
     }
     for (const flagId of save.flags) session.flags.add(flagId);
     session.reputationScore = save.reputation;
@@ -246,9 +268,10 @@ export class GameSession {
       unlockedAchievements: [...this.unlockedAchievements],
       metBosses: [...this.metBosses],
       ownedArtifacts: [...this.ownedArtifacts],
-      equippedArtifactId: this.equippedArtifactId,
+      equippedArtifactIds: [...this.equippedArtifactIds],
       flags: [...this.flags],
       reputation: this.reputationScore,
+      difficulty: this.difficulty,
       savedAt: Date.now(),
     };
   }
@@ -290,15 +313,22 @@ export class GameSession {
     return Object.values(this.content.data.artifacts).map((def) => ({
       def,
       owned: this.ownedArtifacts.has(def.id),
-      equipped: this.equippedArtifactId === def.id,
+      equipped: this.equippedArtifactIds.has(def.id),
     }));
   }
 
-  /** Экипировать найденный артефакт (или null, чтобы снять) — слот один на всех. */
-  equipArtifact(artifactId: ArtifactId | null): ActionResult {
-    if (artifactId !== null && !this.ownedArtifacts.has(artifactId)) return { ok: false, reason: 'Артефакт ещё не найден' };
-    this.equippedArtifactId = artifactId;
+  /** Экипировать найденный артефакт — не больше `ARTIFACT_SLOTS` разом, сними другой сначала. */
+  equipArtifact(artifactId: ArtifactId): ActionResult {
+    if (!this.ownedArtifacts.has(artifactId)) return { ok: false, reason: 'Артефакт ещё не найден' };
+    if (this.equippedArtifactIds.has(artifactId)) return { ok: true };
+    if (this.equippedArtifactIds.size >= ARTIFACT_SLOTS) return { ok: false, reason: 'Все слоты экипировки заняты' };
+    this.equippedArtifactIds.add(artifactId);
     return { ok: true };
+  }
+
+  /** Снять экипированный артефакт — освобождает слот. Безопасно звать и для неэкипированного. */
+  unequipArtifact(artifactId: ArtifactId): void {
+    this.equippedArtifactIds.delete(artifactId);
   }
 
   /** Пересчитывает достижения по текущему состоянию; засчитанные остаются засчитанными навсегда. */
@@ -427,6 +457,22 @@ export class GameSession {
 
   // ---------- Мини-игры ----------
 
+  /**
+   * Входит в указанную мини-игру напрямую, минуя диалоги и квесты — для «Вызова дня»,
+   * где мини-игра запускается сразу при входе на экран. Эффект `startMinigame` (диалоги)
+   * делает то же самое через этот же метод.
+   */
+  enterMinigame(minigameId: MinigameId): void {
+    const def = this.content.minigame(minigameId);
+    this.setMode({
+      kind: 'minigame',
+      def,
+      game: createMinigame(def, this.rng),
+      phase: 'intro',
+      wonBefore: this.wonMinigames.has(def.id),
+    });
+  }
+
   /** Из вступления — в игру. */
   startMinigame(): void {
     const mode = this.currentMode;
@@ -553,10 +599,28 @@ export class GameSession {
     return mode.battle.winner === null && mode.battle.active === 'enemy';
   }
 
+  /**
+   * «Испытание боссов»: сразиться со всеми боссами игры подряд, без передышки между боями —
+   * доступно и без кампании (экран сам проверяет, что игра хоть раз пройдена). Вне кампании:
+   * бьётся стартовой колодой без артефактов, не трогает сохранение, бестиарий и достижения.
+   * Порядок — как боссы объявлены в контенте.
+   */
+  enterBossRush(): void {
+    const bosses = Object.values(this.content.data.bosses);
+    const first = bosses[0];
+    if (!first) throw new Error('нет ни одного босса для «Испытания боссов»');
+    this.bossRush = { bosses, index: 0, startedAt: Date.now() };
+    this.startBossRushBattle(first);
+  }
+
   /** Закрывает экран боя после его окончания (или сдачи) и применяет итоги. */
   leaveBattle(): void {
     const mode = this.currentMode;
     if (mode.kind !== 'battle') return;
+    if (this.bossRush) {
+      this.advanceBossRush(mode.battle.winner === 'player');
+      return;
+    }
     const { boss, battle } = mode;
     const won = battle.winner === 'player';
     if (!won) this.hasLostBattle = true;
@@ -638,6 +702,76 @@ export class GameSession {
       case 'door':
         return;
     }
+  }
+
+  /** Суммарный бонус экипированных артефактов одного типа эффекта (0, если такого нет среди них). */
+  private artifactEffectAmount(type: ArtifactEffect['type']): number {
+    let amount = 0;
+    for (const id of this.equippedArtifactIds) {
+      const effect = this.content.data.artifacts[id]?.effect;
+      if (effect?.type === type) amount += effect.amount;
+    }
+    return amount;
+  }
+
+  private createBattle(
+    boss: BossDef,
+    heroHealth: number,
+    heroPower: HeroPowerDef | undefined,
+    rageGainBonus: number,
+    bossHealth: number,
+  ): CardBattle {
+    return new CardBattle({
+      resolveCard: this.content.card,
+      player: {
+        name: 'Странник',
+        health: heroHealth,
+        deck: this.cards.deck,
+        rageGainBonus,
+        ...(heroPower ? { power: heroPower } : {}),
+      },
+      enemy: { name: boss.name, health: bossHealth, deck: boss.deck, ...(boss.power ? { power: boss.power } : {}) },
+      rng: this.rng,
+      mulligan: true,
+    });
+  }
+
+  /** Бой с очередным боссом «Испытания» — стартовой колодой и здоровьем, без артефактов и NG+. */
+  private startBossRushBattle(boss: BossDef): void {
+    const run = this.bossRush;
+    if (!run) return;
+    const { player } = this.content.data;
+    const battle = this.createBattle(boss, player.heroHealth, player.power, 0, boss.health);
+    this.setMode({ kind: 'battle', boss, battle, bossRush: { index: run.index, total: run.bosses.length } });
+    this.events.emit({ type: 'battleUpdated' });
+  }
+
+  /** После боя внутри «Испытания»: поражение останавливает забег, победа ведёт к следующему боссу. */
+  private advanceBossRush(won: boolean): void {
+    const run = this.bossRush;
+    if (!run) return;
+    if (!won) {
+      this.finishBossRush(run.index);
+      return;
+    }
+    const next = run.bosses[run.index + 1];
+    if (!next) {
+      this.finishBossRush(run.bosses.length);
+      return;
+    }
+    run.index += 1;
+    this.startBossRushBattle(next);
+  }
+
+  private finishBossRush(defeated: number): void {
+    const run = this.bossRush;
+    if (!run) return;
+    const total = run.bosses.length;
+    const elapsedMs = Date.now() - run.startedAt;
+    this.bossRush = null;
+    const score = bossRushScore(defeated, total, elapsedMs);
+    this.setMode({ kind: 'bossRushResult', defeated, total, elapsedMs, score });
+    this.events.emit({ type: 'bossRushFinished', defeated, total, elapsedMs, score });
   }
 
   private battleAction(action: (battle: CardBattle) => ActionResult): ActionResult {
@@ -753,42 +887,21 @@ export class GameSession {
       case 'grantCards':
         this.grantCards(effect.cardIds);
         break;
-      case 'startMinigame': {
-        const def = this.content.minigame(effect.minigameId);
-        this.setMode({
-          kind: 'minigame',
-          def,
-          game: createMinigame(def, this.rng),
-          phase: 'intro',
-          wonBefore: this.wonMinigames.has(def.id),
-        });
+      case 'startMinigame':
+        this.enterMinigame(effect.minigameId);
         break;
-      }
       case 'startBattle': {
         const boss = this.content.boss(effect.bossId);
         this.metBosses.add(boss.id);
         const { player } = this.content.data;
-        const bossHealth = Math.round(boss.health * (1 + NEW_GAME_PLUS_BOSS_HEALTH_STEP * this.newGamePlusCount));
-        const artifact = this.equippedArtifactId ? this.content.data.artifacts[this.equippedArtifactId] : undefined;
-        const heroHealth = player.heroHealth + (artifact?.effect.type === 'heroHealth' ? artifact.effect.amount : 0);
-        const heroPower =
-          player.power && artifact?.effect.type === 'powerCostDelta'
-            ? { ...player.power, cost: Math.max(1, player.power.cost - artifact.effect.amount) }
-            : player.power;
-        const rageGainBonus = artifact?.effect.type === 'rageGainBonus' ? artifact.effect.amount : 0;
-        const battle = new CardBattle({
-          resolveCard: this.content.card,
-          player: {
-            name: 'Странник',
-            health: heroHealth,
-            deck: this.cards.deck,
-            rageGainBonus,
-            ...(heroPower ? { power: heroPower } : {}),
-          },
-          enemy: { name: boss.name, health: bossHealth, deck: boss.deck, ...(boss.power ? { power: boss.power } : {}) },
-          rng: this.rng,
-          mulligan: true,
-        });
+        const bossHealth = Math.round(
+          boss.health * (1 + NEW_GAME_PLUS_BOSS_HEALTH_STEP * this.newGamePlusCount) * DIFFICULTY_BOSS_HEALTH_MULT[this.difficulty],
+        );
+        const heroHealth = player.heroHealth + DIFFICULTY_HERO_HEALTH_DELTA[this.difficulty] + this.artifactEffectAmount('heroHealth');
+        const powerCostDelta = this.artifactEffectAmount('powerCostDelta');
+        const heroPower = player.power && powerCostDelta > 0 ? { ...player.power, cost: Math.max(1, player.power.cost - powerCostDelta) } : player.power;
+        const rageGainBonus = this.artifactEffectAmount('rageGainBonus');
+        const battle = this.createBattle(boss, heroHealth, heroPower, rageGainBonus, bossHealth);
         this.setMode({ kind: 'battle', boss, battle });
         this.events.emit({ type: 'battleUpdated' });
         break;
@@ -810,7 +923,7 @@ export class GameSession {
     const { def } = mode;
     const won = mode.game.status === 'won';
     mode.phase = 'finished';
-    this.events.emit({ type: 'minigameFinished', minigameId: def.id, won });
+    this.events.emit({ type: 'minigameFinished', minigameId: def.id, won, score: won ? minigameScore(mode.game) : undefined });
     if (won) this.addCoins(MINIGAME_WIN_COINS);
     if (won && !this.wonMinigames.has(def.id)) {
       this.wonMinigames.add(def.id);

@@ -1,12 +1,22 @@
 <script setup lang="ts">
 import type { CardDef } from '@core/content/types';
-import { computed } from 'vue';
+import type { Difficulty } from '@core/session/save';
+import { DEFAULT_DIFFICULTY, DIFFICULTIES } from '@core/session/save';
+import { computed, ref } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import { gameContent } from '@content/index';
 import CardFace from '../components/CardFace.vue';
 
 const route = useRoute();
 const router = useRouter();
+
+const difficultyLabels: Record<Difficulty, string> = { easy: 'Лёгкая', normal: 'Обычная', hard: 'Высокая' };
+const difficultyHints: Record<Difficulty, string> = {
+  easy: 'Боссы слабее, у героя больше здоровья.',
+  normal: 'Баланс как задумано.',
+  hard: 'Боссы крепче, у героя меньше здоровья.',
+};
+const difficulty = ref<Difficulty>(DEFAULT_DIFFICULTY);
 
 interface DeckPreview {
   id: string;
@@ -30,7 +40,7 @@ const tintFor = (card: CardDef): number => gameContent.settings[card.setting]?.b
 
 const pick = (deckId: string): void => {
   const slot = typeof route.query.slot === 'string' ? route.query.slot : '0';
-  void router.push({ path: '/play', query: { deck: deckId, slot } });
+  void router.push({ path: '/play', query: { deck: deckId, slot, difficulty: difficulty.value } });
 };
 </script>
 
@@ -39,6 +49,22 @@ const pick = (deckId: string): void => {
     <div class="choose__box">
       <h1 class="choose__title">Выбери колоду</h1>
       <p class="choose__hint">Это только начало — новые карты найдутся по пути.</p>
+
+      <div class="choose__difficulty" role="radiogroup" aria-label="Сложность">
+        <button
+          v-for="level in DIFFICULTIES"
+          :key="level"
+          type="button"
+          class="pixel-button"
+          :class="{ 'pixel-button--ghost': difficulty !== level }"
+          :aria-pressed="difficulty === level"
+          @click="difficulty = level"
+        >
+          {{ difficultyLabels[level] }}
+        </button>
+      </div>
+      <p class="choose__hint">{{ difficultyHints[difficulty] }}</p>
+
       <div class="choose__decks">
         <button
           v-for="deck in decks"
@@ -85,6 +111,13 @@ const pick = (deckId: string): void => {
 .choose__hint {
   font-size: 9px;
   color: var(--muted);
+}
+
+.choose__difficulty {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  justify-content: center;
 }
 
 .choose__decks {

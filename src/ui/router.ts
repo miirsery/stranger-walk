@@ -14,6 +14,12 @@ export const router = createRouter({
     { path: '/story', name: 'story', component: () => import('./views/StoryView.vue') },
     { path: '/hints', name: 'hints', component: () => import('./views/HintsView.vue') },
     { path: '/settings', name: 'settings', component: () => import('./views/SettingsView.vue') },
+    { path: '/cloud', name: 'cloud', component: () => import('./views/CloudAccountView.vue') },
+    { path: '/leaderboard', name: 'leaderboard', component: () => import('./views/LeaderboardView.vue') },
+    { path: '/daily', name: 'daily', component: () => import('./views/DailyPlayView.vue') },
+    { path: '/share/:id', name: 'share', component: () => import('./views/ShareBattleView.vue') },
+    { path: '/deck/:id', name: 'deck-share', component: () => import('./views/ShareDeckView.vue') },
+    { path: '/boss-rush', name: 'boss-rush', component: () => import('./views/BossRushView.vue') },
     { path: '/:pathMatch(.*)*', redirect: '/' },
   ],
 });

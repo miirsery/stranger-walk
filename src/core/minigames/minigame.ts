@@ -34,3 +34,24 @@ export const createMinigame = (def: MinigameDef, rng: Rng): AnyMinigame => {
       return new SlideGame(def, rng);
   }
 };
+
+/**
+ * Результат мини-игры для таблицы рекордов — всегда «чем меньше, тем лучше», чтобы
+ * сравнивать разные типы одной сортировкой: время до победы там, где оно есть
+ * (catch, fishing), иначе штрафной счётчик (ошибки/промахи/ходы).
+ */
+export const minigameScore = (game: AnyMinigame): number => {
+  switch (game.type) {
+    case 'catch':
+    case 'fishing':
+      // Реальные игровые кадры идут не ровно по 16мс — `timeLeftMs` дробный; бэкенд ждёт
+      // целое число (миллисекунда и так достаточная точность для таблицы рекордов).
+      return Math.round(game.def.durationMs - game.timeLeftMs);
+    case 'memory':
+      return game.mistakes;
+    case 'rhythm':
+      return game.misses;
+    case 'slide':
+      return game.moves;
+  }
+};

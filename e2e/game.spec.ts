@@ -189,3 +189,53 @@ test('мини-игра: разговор с фермером открывает
   await reward.locator('button').first().click();
   await expect(reward).toBeHidden();
 });
+
+test('выбор сложности «Высокая» на экране колоды усиливает здоровье босса', async ({ page }) => {
+  await page.goto('/');
+  await page.getByRole('link', { name: 'Играть' }).click();
+  await page.getByRole('link', { name: 'Начать игру' }).first().click();
+  await page.getByRole('button', { name: 'Высокая' }).click();
+  await page.getByRole('button', { name: 'Разведчик' }).click();
+  await page.getByRole('button', { name: 'Глава 1. Тихие луга' }).click();
+
+  await page.evaluate(() => window.__session.cheatTeleport('castle'));
+  await placePlayer(page, { x: 10, y: 2 });
+  await page.keyboard.press('KeyE');
+
+  const mulligan = page.getByRole('dialog', { name: 'Стартовая рука' });
+  for (let i = 0; i < 6 && !(await mulligan.isVisible()); i++) {
+    await page.keyboard.press('KeyE');
+    await page.waitForTimeout(100);
+  }
+  await expect(mulligan).toBeVisible();
+  await mulligan.getByRole('button', { name: /Оставить руку|Заменить/ }).click();
+
+  // Хранитель Колоды: 26 здоровья в контенте, на «Высокой» — round(26 × 1.25) = 33.
+  const battle = page.getByLabel('Карточный бой');
+  await expect(battle).toBeVisible();
+  await expect(battle.getByText('♥ 33')).toBeVisible();
+});
+
+test('экспорт/импорт сохранения файлом: скачанный слот восстанавливает удалённый', async ({ page }) => {
+  await startNewGame(page);
+  // Автосохранение пишет слот почти сразу после входа в мир (см. useGame.ts).
+  await page.waitForTimeout(300);
+
+  await page.goto('/#/slots');
+  const slot = page.locator('.slot').first();
+  await expect(slot.getByText('Тихие луга')).toBeVisible();
+
+  const [download] = await Promise.all([page.waitForEvent('download'), slot.getByRole('button', { name: 'Скачать' }).click()]);
+  const filePath = await download.path();
+  expect(filePath).toBeTruthy();
+
+  await slot.getByRole('button', { name: 'Удалить' }).click();
+  await slot.getByRole('button', { name: 'Точно стереть?' }).click();
+  await expect(slot.getByText('Пусто')).toBeVisible();
+
+  await slot.getByRole('button', { name: 'Загрузить файлом' }).click();
+  await page.locator('input[type="file"]').setInputFiles(filePath as string);
+
+  await expect(slot.getByText('Тихие луга')).toBeVisible();
+  await expect(slot.getByRole('link', { name: 'Продолжить' })).toBeVisible();
+});

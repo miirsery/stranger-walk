@@ -3,6 +3,11 @@ import type { Facing } from '../world/world';
 /** Меняется при несовместимых правках формата; старые сохранения тогда отбрасываются. */
 export const SAVE_VERSION = 1;
 
+/** Выбирается перед новой игрой, независимо от цикла New Game+ — см. `GameSession`. */
+export type Difficulty = 'easy' | 'normal' | 'hard';
+export const DIFFICULTIES: readonly Difficulty[] = ['easy', 'normal', 'hard'];
+export const DEFAULT_DIFFICULTY: Difficulty = 'normal';
+
 export interface QuestSave {
   id: string;
   status: 'active' | 'completed';
@@ -40,12 +45,14 @@ export interface SaveData {
   metBosses: string[];
   /** Найденные (купленные) артефакты — экипировка вне боя, не карты. */
   ownedArtifacts: string[];
-  /** Экипирован максимум один артефакт за раз, или null. */
-  equippedArtifactId: string | null;
+  /** Экипированные артефакты — не больше `ARTIFACT_SLOTS` (см. `GameSession`). */
+  equippedArtifactIds: string[];
   /** Свободные флаги истории — обычно следствие выбора в ветвящемся диалоге. */
   flags: string[];
   /** Репутация — растёт и падает от мелких поступков, меняет реакцию и цены у NPC. */
   reputation: number;
+  /** Выбрана перед новой игрой, не меняется в её процессе — независимо от цикла New Game+. */
+  difficulty: Difficulty;
   /** Когда это сохранение последний раз записывалось (`Date.now()`) — для списка слотов. */
   savedAt: number;
 }
@@ -107,9 +114,15 @@ export const parseSave = (raw: unknown): SaveData | null => {
     unlockedAchievements: isStringArray(raw.unlockedAchievements) ? raw.unlockedAchievements : [],
     metBosses: isStringArray(raw.metBosses) ? raw.metBosses : [],
     ownedArtifacts: isStringArray(raw.ownedArtifacts) ? raw.ownedArtifacts : [],
-    equippedArtifactId: typeof raw.equippedArtifactId === 'string' ? raw.equippedArtifactId : null,
+    // Старый формат — один слот экипировки, не массив; переносим его как единственный элемент.
+    equippedArtifactIds: isStringArray(raw.equippedArtifactIds)
+      ? raw.equippedArtifactIds
+      : typeof raw.equippedArtifactId === 'string'
+        ? [raw.equippedArtifactId]
+        : [],
     flags: isStringArray(raw.flags) ? raw.flags : [],
     reputation: typeof raw.reputation === 'number' && Number.isInteger(raw.reputation) ? raw.reputation : 0,
+    difficulty: DIFFICULTIES.includes(raw.difficulty as Difficulty) ? (raw.difficulty as Difficulty) : DEFAULT_DIFFICULTY,
     savedAt: typeof raw.savedAt === 'number' && Number.isFinite(raw.savedAt) ? raw.savedAt : 0,
   };
 };

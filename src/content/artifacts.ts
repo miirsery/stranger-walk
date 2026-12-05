@@ -1,8 +1,8 @@
 import type { ArtifactDef } from '@core/content/types';
 
 /**
- * Экипировка вне боя — не карты, не занимают место в колоде. Экипирован максимум один
- * артефакт за раз (см. `GameSession.equipArtifact`); продаются у торговца на Тихих лугах.
+ * Экипировка вне боя — не карты, не занимают место в колоде. Экипировано не больше двух
+ * артефактов разом (см. `GameSession.equipArtifact`); продаются у торговца на Тихих лугах.
  */
 export const artifacts: Record<string, ArtifactDef> = {
   amulet_vitality: {

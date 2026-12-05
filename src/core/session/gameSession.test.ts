@@ -5,6 +5,7 @@ import type { Point } from '../content/types';
 import { tileCenter } from '../world/tileMap';
 import type { SessionEvent } from './gameSession';
 import { GameSession } from './gameSession';
+import { parseSave } from './save';
 
 const idle = { x: 0, y: 0 };
 
@@ -161,7 +162,7 @@ describe('GameSession', () => {
     skipDialog(session);
     expect(session.mode.kind).toBe('minigame');
     winMinigame(session);
-    expect(events).toContainEqual({ type: 'minigameFinished', minigameId: 'harvest', won: true });
+    expect(events).toContainEqual({ type: 'minigameFinished', minigameId: 'harvest', won: true, score: expect.any(Number) });
     // Итог остаётся на экране, пока игрок не выйдет кнопкой действия.
     expect(session.mode.kind).toBe('minigame');
     session.interact();
@@ -1054,8 +1055,30 @@ describe('GameSession', () => {
 
       expect(session.equipArtifact('mage_glove')).toEqual({ ok: true });
       expect(session.artifacts().find((entry) => entry.def.id === 'mage_glove')?.equipped).toBe(true);
-      expect(session.equipArtifact(null)).toEqual({ ok: true });
+      session.unequipArtifact('mage_glove');
       expect(session.artifacts().every((entry) => !entry.equipped)).toBe(true);
+    });
+
+    it('экипировать можно не больше двух артефактов разом', () => {
+      const session = createSession(gameContent, { seed: 3 });
+      earnCoins(session, 10);
+      talk(session, { x: 23, y: 12 });
+      session.buyArtifact(0);
+      session.buyArtifact(1);
+      session.buyArtifact(2);
+      session.leaveTrade();
+
+      expect(session.equipArtifact('amulet_vitality')).toEqual({ ok: true });
+      expect(session.equipArtifact('mage_glove')).toEqual({ ok: true });
+      expect(session.equipArtifact('fury_belt')).toEqual({ ok: false, reason: 'Все слоты экипировки заняты' });
+      expect(session.artifacts().filter((entry) => entry.equipped).map((entry) => entry.def.id).sort()).toEqual([
+        'amulet_vitality',
+        'mage_glove',
+      ]);
+
+      // Снять один — освобождается слот для третьего.
+      session.unequipArtifact('mage_glove');
+      expect(session.equipArtifact('fury_belt')).toEqual({ ok: true });
     });
 
     // Порядок предложений торговки Лины: amulet_vitality, mage_glove, fury_belt.
@@ -1103,6 +1126,32 @@ describe('GameSession', () => {
       expect(mode.battle.snapshot().sides.player.rageGainBonus).toBe(1);
     });
 
+    it('два экипированных артефакта действуют в бою одновременно', () => {
+      const keeper = new ContentRegistry(gameContent).boss('keeper');
+      const session = createSession(
+        { ...gameContent, bosses: { ...gameContent.bosses, keeper: { ...keeper, health: 1 } } },
+        { seed: 5 },
+      );
+      earnCoins(session, 10);
+      talk(session, { x: 23, y: 12 });
+      session.buyArtifact(ARTIFACT_OFFER_INDEX.amulet_vitality as number);
+      session.buyArtifact(ARTIFACT_OFFER_INDEX.fury_belt as number);
+      session.leaveTrade();
+      session.equipArtifact('amulet_vitality');
+      session.equipArtifact('fury_belt');
+
+      session.world.loadLevel('castle');
+      session.quests.start('final_game');
+      session.quests.handle({ type: 'levelEntered', levelId: 'castle' });
+      place(session, { x: 10, y: 2 });
+      session.interact();
+      skipDialog(session);
+      const mode = session.mode;
+      if (mode.kind !== 'battle') throw new Error(`ожидался бой, а не ${mode.kind}`);
+      expect(mode.battle.snapshot().sides.player.hero.maxHealth).toBe(gameContent.player.heroHealth + 4);
+      expect(mode.battle.snapshot().sides.player.rageGainBonus).toBe(1);
+    });
+
     it('без артефакта сила героя и здоровье — как в контенте', () => {
       const keeper = new ContentRegistry(gameContent).boss('keeper');
       const session = createSession(
@@ -1120,6 +1169,121 @@ describe('GameSession', () => {
       expect(mode.battle.snapshot().sides.player.hero.maxHealth).toBe(gameContent.player.heroHealth);
       expect(mode.battle.snapshot().sides.player.power?.cost).toBe(gameContent.player.power?.cost);
       expect(mode.battle.snapshot().sides.player.rageGainBonus).toBe(0);
+    });
+  });
+
+  describe('Сложность', () => {
+    const keeperHealth = new ContentRegistry(gameContent).boss('keeper').health;
+
+    const bossHealthInBattle = (session: GameSession): number => {
+      const mode = session.mode;
+      if (mode.kind !== 'battle') throw new Error(`ожидался бой, а не ${mode.kind}`);
+      return mode.battle.snapshot().sides.enemy.hero.maxHealth;
+    };
+
+    const heroHealthInBattle = (session: GameSession): number => {
+      const mode = session.mode;
+      if (mode.kind !== 'battle') throw new Error(`ожидался бой, а не ${mode.kind}`);
+      return mode.battle.snapshot().sides.player.hero.maxHealth;
+    };
+
+    const enterKeeperBattle = (session: GameSession): void => {
+      session.world.loadLevel('castle');
+      session.quests.start('final_game');
+      session.quests.handle({ type: 'levelEntered', levelId: 'castle' });
+      place(session, { x: 10, y: 2 });
+      session.interact();
+      skipDialog(session);
+    };
+
+    it('без выбора сложности — как «обычная», значения как в контенте', () => {
+      const session = createSession(gameContent, { seed: 5 });
+      enterKeeperBattle(session);
+      expect(bossHealthInBattle(session)).toBe(keeperHealth);
+      expect(heroHealthInBattle(session)).toBe(gameContent.player.heroHealth);
+    });
+
+    it('«Лёгкая»: у боссов меньше здоровья, у героя — больше', () => {
+      const session = createSession(gameContent, { seed: 5, difficulty: 'easy' });
+      enterKeeperBattle(session);
+      expect(bossHealthInBattle(session)).toBe(Math.round(keeperHealth * 0.8));
+      expect(heroHealthInBattle(session)).toBe(gameContent.player.heroHealth + 4);
+    });
+
+    it('«Высокая»: у боссов больше здоровья, у героя — меньше', () => {
+      const session = createSession(gameContent, { seed: 5, difficulty: 'hard' });
+      enterKeeperBattle(session);
+      expect(bossHealthInBattle(session)).toBe(Math.round(keeperHealth * 1.25));
+      expect(heroHealthInBattle(session)).toBe(gameContent.player.heroHealth - 4);
+    });
+
+    it('сохраняется и переживает восстановление сессии — не как New Game+', () => {
+      const session = createSession(gameContent, { seed: 5, difficulty: 'hard' });
+      const save = session.serialize();
+      expect(save.difficulty).toBe('hard');
+
+      const restored = GameSession.restore(gameContent, save);
+      enterKeeperBattle(restored);
+      expect(bossHealthInBattle(restored)).toBe(Math.round(keeperHealth * 1.25));
+    });
+
+    it('старое сохранение без поля difficulty читается как «обычная»', () => {
+      const session = createSession(gameContent, { seed: 5 });
+      const raw: Record<string, unknown> = { ...session.serialize() };
+      delete raw.difficulty;
+      const parsed = parseSave(raw);
+      if (!parsed) throw new Error('ожидалось валидное сохранение');
+      const restored = GameSession.restore(gameContent, parsed);
+      enterKeeperBattle(restored);
+      expect(bossHealthInBattle(restored)).toBe(keeperHealth);
+    });
+  });
+
+  describe('Испытание боссов', () => {
+    const bossCount = Object.keys(gameContent.bosses).length;
+
+    it('победа над всеми боссами подряд даёт итог с полным числом побед', () => {
+      const session = createSession(gameContent, { seed: 9 });
+      const events = record(session);
+      session.enterBossRush();
+      for (let i = 0; i < bossCount; i++) {
+        const mode = session.mode;
+        if (mode.kind !== 'battle') throw new Error(`ожидался бой, а не ${mode.kind}`);
+        expect(mode.bossRush).toEqual({ index: i, total: bossCount });
+        session.cheatWinBattle();
+        session.leaveBattle();
+      }
+      const result = session.mode;
+      if (result.kind !== 'bossRushResult') throw new Error(`ожидался итог, а не ${result.kind}`);
+      expect(result.defeated).toBe(bossCount);
+      expect(result.total).toBe(bossCount);
+      expect(events).toContainEqual({ type: 'bossRushFinished', defeated: bossCount, total: bossCount, elapsedMs: result.elapsedMs, score: result.score });
+      // Испытание — вне кампании: оно не отмечает боссов побеждёнными в обычном прогрессе.
+      expect(session.bestiary().every((entry) => !entry.defeated)).toBe(true);
+    });
+
+    it('поражение на втором боссе останавливает забег с одной победой', () => {
+      const session = createSession(gameContent, { seed: 9 });
+      session.enterBossRush();
+      session.cheatWinBattle();
+      session.leaveBattle();
+      // Второй бой проигран — сдаёмся, не дожидаясь исхода.
+      session.leaveBattle();
+      const result = session.mode;
+      if (result.kind !== 'bossRushResult') throw new Error(`ожидался итог, а не ${result.kind}`);
+      expect(result.defeated).toBe(1);
+      expect(result.total).toBe(bossCount);
+    });
+
+    it('новый забег начинается заново, даже если предыдущий не был доведён до конца', () => {
+      const session = createSession(gameContent, { seed: 9 });
+      session.enterBossRush();
+      session.cheatWinBattle();
+      session.leaveBattle();
+      session.enterBossRush();
+      const mode = session.mode;
+      if (mode.kind !== 'battle') throw new Error(`ожидался бой, а не ${mode.kind}`);
+      expect(mode.bossRush).toEqual({ index: 0, total: bossCount });
     });
   });
 });

@@ -6,12 +6,15 @@ import type { ArtifactOffer, MinigameDef, TradeOffer } from '@core/content/types
 import type { QuestView } from '@core/quests/questLog';
 import type { DialogState, MinigamePhase, Mode, SessionEvent } from '@core/session/gameSession';
 import { GameSession } from '@core/session/gameSession';
+import { DIFFICULTIES } from '@core/session/save';
 import { attachAudio } from '@/audio/audioDirector';
 import { audio } from '@/audio/chiptune';
 import { InputHub } from '@/input/inputHub';
+import { cloudApi } from '@/platform/cloudApi';
 import type { SaveStorage } from '@/platform/saveStorage';
 import type { GameHandle } from '@/render/createGame';
 import { setCrashContext } from '../errorReporting';
+import { useCloudStore } from '../stores/cloud';
 import { TEXT_SPEED_CPS, useSettingsStore } from '../stores/settings';
 
 export interface Toast {
@@ -58,6 +61,10 @@ export interface GameBridge {
   tradeArtifactOffers: ShallowRef<ArtifactOffer[] | null>;
   /** Финальная сцена после победы над последним боссом, или null. */
   finale: ShallowRef<{ title: string; lines: string[] } | null>;
+  /** Какой по счёту босс идёт в «Испытании боссов» сейчас, или null — вне него. */
+  bossRushProgress: Ref<{ index: number; total: number } | null>;
+  /** Итог «Испытания боссов» (сколько побед, время, счёт для таблицы рекордов), или null. */
+  bossRushResult: ShallowRef<{ defeated: number; total: number; elapsedMs: number; score: number } | null>;
   /** Вступительная сцена уровня (глава из журнала при первом входе), или null. */
   scene: ShallowRef<{ title: string; text: string } | null>;
   /** Записать прогресс прямо сейчас (помимо автосохранения). */
@@ -76,6 +83,17 @@ export interface GameOptions {
   slot: number;
   /** id из `gameContent.starterDecks` — какую колоду выбрал игрок для новой игры. */
   starterDeckId?: string;
+  /** Выбрана перед новой игрой (экран «Выбери колоду») — сырая строка, как `starterDeckId`;
+   *  при продолжении игнорируется, сложность берётся из сохранения. */
+  difficulty?: string;
+  /** Сид ГПСЧ сессии; по умолчанию — `Date.now()`. «Вызов дня» задаёт общий сид на сутки. */
+  seed?: number;
+  /**
+   * «Вызов дня»: сессия одноразовая и не часть кампании — пропускаем тосты о квестах/картах/
+   * монетах (они не про эту мини-игру) и обычную отправку рекорда (экран шлёт его сам,
+   * в отдельную таблицу «Вызова дня», а не в рекорды этой мини-игры).
+   */
+  dailyMode?: boolean;
 }
 
 const TOAST_MS = 4000;
@@ -90,11 +108,15 @@ const AUTOSAVE_MS = 5000;
 export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions): GameBridge => {
   const { storage, slot } = options;
   const save = options.continueGame ? storage.load(slot) : null;
-  const seed = Date.now();
+  const seed = options.seed ?? Date.now();
   const starterDeck = gameContent.starterDecks.find((deck) => deck.id === options.starterDeckId)?.cards;
-  const session = save ? GameSession.restore(gameContent, save, { seed }) : new GameSession(gameContent, { seed, starterDeck });
+  const difficulty = DIFFICULTIES.find((candidate) => candidate === options.difficulty);
+  const session = save
+    ? GameSession.restore(gameContent, save, { seed })
+    : new GameSession(gameContent, { seed, starterDeck, difficulty });
   const input = new InputHub();
   const settings = useSettingsStore();
+  const cloud = useCloudStore();
   watch(() => settings.keyBindings, (bindings) => input.setKeyBindings(bindings), { immediate: true, deep: true });
   watch(() => settings.padActionButton, (index) => input.setPadActionButton(index), { immediate: true });
 
@@ -119,6 +141,8 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
   const tradeOffers = shallowRef<TradeOffer[] | null>(null);
   const tradeArtifactOffers = shallowRef<ArtifactOffer[] | null>(null);
   const finale = shallowRef<{ title: string; lines: string[] } | null>(null);
+  const bossRushProgress = ref<{ index: number; total: number } | null>(null);
+  const bossRushResult = shallowRef<{ defeated: number; total: number; elapsedMs: number; score: number } | null>(null);
   const scene = shallowRef<{ title: string; text: string } | null>(null);
   const lastSavedAt = ref<number | null>(null);
 
@@ -205,6 +229,11 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
     tradeOffers.value = mode.kind === 'trade' ? [...mode.offers] : null;
     tradeArtifactOffers.value = mode.kind === 'trade' ? [...mode.artifactOffers] : null;
     finale.value = mode.kind === 'finale' ? { title: mode.title, lines: [...mode.lines] } : null;
+    bossRushProgress.value = mode.kind === 'battle' && mode.bossRush ? { ...mode.bossRush } : null;
+    bossRushResult.value =
+      mode.kind === 'bossRushResult'
+        ? { defeated: mode.defeated, total: mode.total, elapsedMs: mode.elapsedMs, score: mode.score }
+        : null;
     scene.value = mode.kind === 'scene' ? { title: mode.title, text: mode.text } : null;
     quests.value = session.quests.list();
     cardTotal.value = session.cards.total;
@@ -232,6 +261,9 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
   const onEvent = (event: SessionEvent): void => {
     refresh();
     if (event.type !== 'dialogAdvanced' && event.type !== 'battleUpdated') saveNow();
+    // «Вызов дня»: одноразовая сессия вне кампании — экран сам решает, что показать
+    // и куда отправить счёт (в таблицу «Вызова дня», а не в обычные рекорды мини-игры).
+    if (options.dailyMode) return;
     if (event.type === 'questStarted') toast(`Новый квест: ${event.quest.title}`);
     if (event.type === 'questCompleted') toast(`Квест выполнен: ${event.quest.title}`);
     if (event.type === 'cardsGranted') {
@@ -239,6 +271,10 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
       toast(`Получены карты: ${names}`);
     }
     if (event.type === 'coinsGranted') toast(`Получено монет: ${event.amount}`);
+    // Рекорд — необязательный слой сверху: без входа в облако просто не отправляем ничего.
+    if (event.type === 'minigameFinished' && event.won && event.score !== undefined && cloud.loggedIn) {
+      cloudApi.putScore(event.minigameId, event.score).catch(() => {});
+    }
   };
 
   // Мир замирает и на паузе, и пока открыта панель.
@@ -278,6 +314,9 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
         if (paused.value || panel.value !== null) return;
         // Пока реплика ещё «печатается», кнопка действия сперва доигрывает её целиком — и для клавиатуры, и для клика.
         if (modeKind.value === 'dialog' && !dialogFullyRevealed.value) revealDialogNow();
+        // «Вызов дня»: на итоговом экране `interact()` сам вызвал бы `quitMinigame()` и раскрыл
+        // спрятанный за экраном мир — там выход только через кнопки HUD, минующие сессию.
+        else if (options.dailyMode && modeKind.value === 'minigame' && minigamePhase.value === 'finished') return;
         else session.interact();
       }),
     );
@@ -337,6 +376,8 @@ export const useGame = (container: Ref<HTMLElement | null>, options: GameOptions
     tradeArtifactOffers,
     finale,
     scene,
+    bossRushProgress,
+    bossRushResult,
     saveNow,
     lastSavedAt,
   };

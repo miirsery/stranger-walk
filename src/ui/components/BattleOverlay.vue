@@ -3,6 +3,7 @@ import type { AttackTarget, BattleState, UnitState } from '@core/battle/cardBatt
 import type { CardDef } from '@core/content/types';
 import type { GameSession } from '@core/session/gameSession';
 import { computed, onBeforeUnmount, ref, watch } from 'vue';
+import { CloudApiError, CloudUnavailableError, cloudApi } from '@/platform/cloudApi';
 import { useSettingsStore } from '../stores/settings';
 import CardFace from './CardFace.vue';
 import { KEYWORD_DESCRIPTIONS, KEYWORD_LABELS } from './cardKeywords';
@@ -28,6 +29,70 @@ const enemyTurn = computed(
   () => props.state.phase === 'play' && props.state.active === 'enemy' && props.state.winner === null,
 );
 const lastLog = computed(() => props.state.log.slice(-4));
+
+// --- Шаринг победы: снимок боя (не всё сохранение) для показа другим по ссылке. ---
+const shareBusy = ref(false);
+const shareUrl = ref<string | null>(null);
+const shareError = ref<string | null>(null);
+
+const describeShareError = (thrown: unknown): string => {
+  if (thrown instanceof CloudUnavailableError) return 'Сервер недоступен — проверьте, что бэкенд запущен.';
+  if (thrown instanceof CloudApiError && thrown.status === 401) return 'Войдите в аккаунт облака («Облако» в меню), чтобы поделиться.';
+  if (thrown instanceof CloudApiError) return thrown.message;
+  return 'Не удалось создать ссылку';
+};
+
+const createShare = async (): Promise<void> => {
+  const mode = props.session.mode;
+  if (mode.kind !== 'battle' || props.state.winner !== 'player') return;
+  shareBusy.value = true;
+  shareError.value = null;
+  try {
+    const { id } = await cloudApi.createBattleShare({
+      bossId: mode.boss.id,
+      bossName: enemy.value.hero.name,
+      heroName: player.value.hero.name,
+      turn: props.state.turn,
+      heroHealth: player.value.hero.health,
+      heroMaxHealth: player.value.hero.maxHealth,
+      enemyHealth: enemy.value.hero.health,
+      enemyMaxHealth: enemy.value.hero.maxHealth,
+      log: props.state.log,
+    });
+    shareUrl.value = `${window.location.origin}${window.location.pathname}#/share/${id}`;
+  } catch (thrown) {
+    shareError.value = describeShareError(thrown);
+  } finally {
+    shareBusy.value = false;
+  }
+};
+
+const copyShareUrl = (): void => {
+  if (shareUrl.value) void navigator.clipboard.writeText(shareUrl.value).catch(() => {});
+};
+
+// --- Шаринг колоды: снимок активной колоды на момент победы, рядом с «Поделиться боем». ---
+const deckShareBusy = ref(false);
+const deckShareUrl = ref<string | null>(null);
+const deckShareError = ref<string | null>(null);
+
+const createDeckShare = async (): Promise<void> => {
+  if (props.state.winner !== 'player') return;
+  deckShareBusy.value = true;
+  deckShareError.value = null;
+  try {
+    const { id } = await cloudApi.createDeckShare({ heroName: player.value.hero.name, cards: [...props.session.cards.deck] });
+    deckShareUrl.value = `${window.location.origin}${window.location.pathname}#/deck/${id}`;
+  } catch (thrown) {
+    deckShareError.value = describeShareError(thrown);
+  } finally {
+    deckShareBusy.value = false;
+  }
+};
+
+const copyDeckShareUrl = (): void => {
+  if (deckShareUrl.value) void navigator.clipboard.writeText(deckShareUrl.value).catch(() => {});
+};
 
 /** Пауза между действиями противника, чтобы игрок успевал следить за ходом. */
 const ENEMY_STEP_MS = 700;
@@ -619,6 +684,29 @@ watch(
         <h2 :class="state.winner === 'player' ? 'battle__win' : 'battle__lose'">
           {{ state.winner === 'player' ? 'Победа!' : 'Поражение' }}
         </h2>
+
+        <template v-if="state.winner === 'player'">
+          <div class="battle__share-row">
+            <p v-if="shareUrl" class="battle__share-url">
+              <input class="battle__share-input" type="text" :value="shareUrl" readonly @click="($event.target as HTMLInputElement).select()" />
+              <button type="button" class="pixel-button pixel-button--ghost battle__share-copy" @click="copyShareUrl">Скопировать</button>
+            </p>
+            <button v-else type="button" class="pixel-button pixel-button--ghost" :disabled="shareBusy" @click="createShare">
+              {{ shareBusy ? 'Создаём ссылку…' : 'Поделиться' }}
+            </button>
+
+            <p v-if="deckShareUrl" class="battle__share-url">
+              <input class="battle__share-input" type="text" :value="deckShareUrl" readonly @click="($event.target as HTMLInputElement).select()" />
+              <button type="button" class="pixel-button pixel-button--ghost battle__share-copy" @click="copyDeckShareUrl">Скопировать</button>
+            </p>
+            <button v-else type="button" class="pixel-button pixel-button--ghost" :disabled="deckShareBusy" @click="createDeckShare">
+              {{ deckShareBusy ? 'Создаём ссылку…' : 'Поделиться колодой' }}
+            </button>
+          </div>
+          <p v-if="shareError" class="battle__share-error">{{ shareError }}</p>
+          <p v-if="deckShareError" class="battle__share-error">{{ deckShareError }}</p>
+        </template>
+
         <button type="button" class="pixel-button" @click="session.leaveBattle()">Продолжить</button>
       </div>
     </div>
@@ -1132,6 +1220,36 @@ watch(
 
 .battle__lose {
   font-size: 20px;
+  color: var(--red);
+}
+
+.battle__share-row {
+  display: grid;
+  gap: 10px;
+}
+
+.battle__share-url {
+  display: flex;
+  gap: 10px;
+}
+
+.battle__share-input {
+  flex: 1;
+  min-width: 0;
+  padding: 10px;
+  font: inherit;
+  font-size: 9px;
+  color: var(--text);
+  background: var(--night);
+  border: var(--px) solid var(--edge);
+}
+
+.battle__share-copy {
+  flex-shrink: 0;
+}
+
+.battle__share-error {
+  font-size: 9px;
   color: var(--red);
 }
 

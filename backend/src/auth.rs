@@ -14,6 +14,7 @@ const SESSION_COOKIE: &str = "sw_session";
 const SESSION_DAYS: i64 = 30;
 
 #[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RegisterRequest {
     username: String,
     password: String,
@@ -27,6 +28,7 @@ pub struct LoginRequest {
 }
 
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct PlayerResponse {
     id: String,
     username: String,
@@ -183,19 +185,28 @@ pub async fn logout(State(state): State<AppState>, jar: CookieJar) -> Result<Coo
 }
 
 pub async fn me(State(state): State<AppState>, jar: CookieJar) -> Result<Json<PlayerResponse>, AppError> {
+    let player_id = session_player_id(&state, &jar).await?;
+
+    let row: Option<(String, String)> = sqlx::query_as("SELECT username, display_name FROM players WHERE id = $1::uuid")
+        .bind(&player_id)
+        .fetch_optional(&state.pool)
+        .await?;
+
+    let (username, display_name) = row.ok_or(AppError::Unauthorized)?;
+    Ok(Json(PlayerResponse { id: player_id, username, display_name }))
+}
+
+/// Достаёт id игрока из cookie-сессии или возвращает 401 — общая часть `me` и маршрутов
+/// сохранений (`saves.rs`), которым тоже нужно знать, кто сейчас обращается к API.
+pub async fn session_player_id(state: &AppState, jar: &CookieJar) -> Result<String, AppError> {
     let token = jar.get(SESSION_COOKIE).ok_or(AppError::Unauthorized)?;
     let hash = Sha256::digest(token.value().as_bytes()).to_vec();
 
-    let row: Option<(String, String, String)> = sqlx::query_as(
-        "SELECT players.id::text, players.username, players.display_name
-         FROM sessions
-         JOIN players ON players.id = sessions.player_id
-         WHERE sessions.token_hash = $1 AND sessions.expires_at > now()",
-    )
-    .bind(hash)
-    .fetch_optional(&state.pool)
-    .await?;
+    let row: Option<(String,)> =
+        sqlx::query_as("SELECT player_id::text FROM sessions WHERE token_hash = $1 AND expires_at > now()")
+            .bind(hash)
+            .fetch_optional(&state.pool)
+            .await?;
 
-    let (id, username, display_name) = row.ok_or(AppError::Unauthorized)?;
-    Ok(Json(PlayerResponse { id, username, display_name }))
+    row.map(|(id,)| id).ok_or(AppError::Unauthorized)
 }

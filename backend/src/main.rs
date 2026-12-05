@@ -6,8 +6,14 @@
 
 mod auth;
 mod config;
+mod deck_shares;
 mod error;
+mod ids;
+mod leaderboard;
 mod routes;
+mod saves;
+mod settings;
+mod shares;
 mod state;
 
 use anyhow::Context;

@@ -84,6 +84,15 @@ describe('сохранение прогресса', () => {
     expect(restored.world.playerTile).toEqual({ x: 1, y: 2 });
   });
 
+  it('старый формат экипировки (один id, не массив) переносится как первый слот', () => {
+    const base: Record<string, unknown> = { ...progressed().serialize() };
+    delete base.equippedArtifactIds;
+    base.equippedArtifactId = 'mage_glove';
+    const save = parseSave(base);
+    if (!save) throw new Error('сохранение не распознано');
+    expect(save.equippedArtifactIds).toEqual(['mage_glove']);
+  });
+
   it('parseSave отклоняет чужие и испорченные данные', () => {
     const valid = progressed().serialize();
     expect(parseSave(valid)).toEqual(valid);

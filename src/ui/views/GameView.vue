@@ -33,6 +33,7 @@ const game = useGame(container, {
   continueGame: route.query.continue === '1',
   slot,
   starterDeckId: typeof route.query.deck === 'string' ? route.query.deck : undefined,
+  difficulty: typeof route.query.difficulty === 'string' ? route.query.difficulty : undefined,
 });
 const debug = isDebugEnabled();
 const {

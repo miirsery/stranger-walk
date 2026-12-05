@@ -1,5 +1,5 @@
 import { defineStore } from 'pinia';
-import { ref, watch } from 'vue';
+import { nextTick, ref, watch } from 'vue';
 import { audio } from '@/audio/chiptune';
 
 export type TouchControlsMode = 'auto' | 'on' | 'off';
@@ -63,6 +63,22 @@ interface StoredSettings {
   padActionButton: number;
   /** Последняя версия, для которой показан экран «что нового»; '' — ещё ни разу. */
   lastSeenVersion: string;
+  /**
+   * Когда в последний раз менялось что-то из синхронизируемого облаком подмножества
+   * (`keyBindings`, `padActionButton`, `textSpeed`, `highContrast`) — `null`, если это
+   * устройство их вообще не трогало (свежая установка на одних настройках по умолчанию).
+   */
+  settingsUpdatedAt: number | null;
+}
+
+/** Подмножество настроек, которое синхронизируется с облаком (см. `CloudAccountView.vue`) —
+ *  управление, контрастность и скорость текста; громкость и тач-управление зависят от
+ *  конкретного устройства и остаются только в этом браузере. */
+export interface SyncedSettings {
+  keyBindings: KeyBindings;
+  padActionButton: number;
+  textSpeed: TextSpeed;
+  highContrast: boolean;
 }
 
 // v3: музыка по умолчанию выключена — старые сохранённые значения не подхватываются.
@@ -78,6 +94,7 @@ const DEFAULTS: StoredSettings = {
   keyBindings: DEFAULT_KEY_BINDINGS,
   padActionButton: DEFAULT_PAD_ACTION_BUTTON,
   lastSeenVersion: '',
+  settingsUpdatedAt: null,
 };
 
 const loadKeyBindings = (value: unknown): KeyBindings => {
@@ -112,10 +129,20 @@ const load = (): StoredSettings => {
           ? data.padActionButton
           : DEFAULTS.padActionButton,
       lastSeenVersion: typeof data.lastSeenVersion === 'string' ? data.lastSeenVersion : DEFAULTS.lastSeenVersion,
+      settingsUpdatedAt: typeof data.settingsUpdatedAt === 'number' ? data.settingsUpdatedAt : DEFAULTS.settingsUpdatedAt,
     };
   } catch {
     return { ...DEFAULTS };
   }
+};
+
+/** Разбирает синхронизируемое подмножество из произвольных данных (ответ облака) — `null`, если формат не подходит. */
+export const parseSyncedSettings = (raw: unknown): SyncedSettings | null => {
+  const data = typeof raw === 'object' && raw !== null ? (raw as Partial<Record<keyof SyncedSettings, unknown>>) : {};
+  const textSpeed = TEXT_SPEEDS.find((speed) => speed === data.textSpeed);
+  const { padActionButton } = data;
+  if (!textSpeed || typeof padActionButton !== 'number' || !Number.isInteger(padActionButton) || padActionButton < 0) return null;
+  return { keyBindings: loadKeyBindings(data.keyBindings), padActionButton, textSpeed, highContrast: data.highContrast === true };
 };
 
 /** Настройки приложения (не прогресс игры): громкость и сенсорное управление. */
@@ -131,6 +158,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const keyBindings = ref<KeyBindings>(initial.keyBindings);
   const padActionButton = ref(initial.padActionButton);
   const lastSeenVersion = ref(initial.lastSeenVersion);
+  const settingsUpdatedAt = ref(initial.settingsUpdatedAt);
 
   watch(
     [
@@ -144,6 +172,7 @@ export const useSettingsStore = defineStore('settings', () => {
       keyBindings,
       padActionButton,
       lastSeenVersion,
+      settingsUpdatedAt,
     ],
     () => {
       audio.setMusicVolume(musicVolume.value);
@@ -160,6 +189,7 @@ export const useSettingsStore = defineStore('settings', () => {
           keyBindings: keyBindings.value,
           padActionButton: padActionButton.value,
           lastSeenVersion: lastSeenVersion.value,
+          settingsUpdatedAt: settingsUpdatedAt.value,
         };
         localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
       } catch {
@@ -168,6 +198,29 @@ export const useSettingsStore = defineStore('settings', () => {
     },
     { deep: true, immediate: true },
   );
+
+  // Отмечает локальное время последнего изменения синхронизируемого подмножества — отдельно
+  // от общего сохранения выше, чтобы громкость или тач-управление не выглядели изменением,
+  // которое надо отправлять в облако. Применение настроек ИЗ облака (`applySyncedSettings`)
+  // временно отключает это — иначе `settingsUpdatedAt` сразу перезаписался бы текущим временем
+  // и устройство посчитало бы только что скачанные настройки своим несинхронизированным изменением.
+  let suppressTouch = false;
+  watch([keyBindings, padActionButton, textSpeed, highContrast], () => {
+    if (!suppressTouch) settingsUpdatedAt.value = Date.now();
+  });
+
+  /** Применяет настройки, пришедшие из облака, — не считается локальным изменением. */
+  const applySyncedSettings = (data: SyncedSettings, updatedAt: number): void => {
+    suppressTouch = true;
+    keyBindings.value = data.keyBindings;
+    padActionButton.value = data.padActionButton;
+    textSpeed.value = data.textSpeed;
+    highContrast.value = data.highContrast;
+    settingsUpdatedAt.value = updatedAt;
+    void nextTick(() => {
+      suppressTouch = false;
+    });
+  };
 
   return {
     musicVolume,
@@ -180,5 +233,7 @@ export const useSettingsStore = defineStore('settings', () => {
     keyBindings,
     padActionButton,
     lastSeenVersion,
+    settingsUpdatedAt,
+    applySyncedSettings,
   };
 });

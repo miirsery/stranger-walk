@@ -1,8 +1,9 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { RouterLink } from 'vue-router';
 import { gameContent } from '@content/index';
 import { audio } from '@/audio/chiptune';
+import { bossRushUnlocked } from '@/platform/bossRushUnlock';
 import ChangelogOverlay from '../components/ChangelogOverlay.vue';
 import type { ChangelogEntry } from '../changelog';
 import { CHANGELOG, CURRENT_VERSION } from '../changelog';
@@ -10,12 +11,18 @@ import { useSettingsStore } from '../stores/settings';
 
 const settings = useSettingsStore();
 
-const items = [
+// Пересчитывается при каждом показе меню — после победы над финальным боссом пункт появляется,
+// не дожидаясь перезагрузки страницы.
+const items = computed(() => [
   { to: '/controls', label: 'Управление' },
   { to: '/story', label: 'Сюжет' },
   { to: '/hints', label: 'Подсказки' },
   { to: '/settings', label: 'Настройки' },
-];
+  { to: '/cloud', label: 'Облако' },
+  { to: '/leaderboard', label: 'Рекорды' },
+  { to: '/daily', label: 'Вызов дня' },
+  ...(bossRushUnlocked(gameContent) ? [{ to: '/boss-rush', label: 'Испытание боссов' }] : []),
+]);
 
 /** Записи с момента последнего показанного «что нового» — те же до текущей версии. */
 const unseenChangelog = ref<ChangelogEntry[]>([]);
@@ -28,6 +35,7 @@ onMounted(() => {
   void import('./SaveSlotsView.vue');
   void import('./ChooseDeckView.vue');
   void import('./GameView.vue');
+  void import('./BossRushView.vue');
 
   // Первый запуск вообще (или до появления этой фичи) — не показываем историю, просто запоминаем версию.
   if (!settings.lastSeenVersion) {

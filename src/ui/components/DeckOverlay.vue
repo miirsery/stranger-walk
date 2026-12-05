@@ -61,15 +61,22 @@ const remove = (cardId: string): void => {
 };
 
 // ---------- Артефакты ----------
-// Экипировка вне боя — не карты, слот один; владение и выбор живут в сессии, не в колоде.
+// Экипировка вне боя — не карты, слотов несколько; владение и выбор живут в сессии, не в колоде.
 const artifacts = computed(() => {
   void version.value;
   return props.session.artifacts();
 });
+const artifactError = ref('');
 
 const toggleArtifact = (artifactId: string, equipped: boolean, owned: boolean): void => {
   if (!owned) return;
-  props.session.equipArtifact(equipped ? null : artifactId);
+  if (equipped) {
+    props.session.unequipArtifact(artifactId);
+    artifactError.value = '';
+  } else {
+    const result = props.session.equipArtifact(artifactId);
+    artifactError.value = result.ok ? '' : result.reason;
+  }
   version.value += 1;
 };
 </script>
@@ -88,7 +95,7 @@ const toggleArtifact = (artifactId: string, equipped: boolean, owned: boolean): 
         В бой идут только карты из колоды. Не больше {{ rules.maxCopies }} копий одной карты.
       </p>
       <section class="deck__artifacts" aria-label="Артефакты">
-        <h3 class="deck__artifacts-title">Артефакты · экипирован один</h3>
+        <h3 class="deck__artifacts-title">Артефакты · экипировано {{ artifacts.filter((entry) => entry.equipped).length }}/2</h3>
         <ul class="deck__artifact-list">
           <li v-for="entry in artifacts" :key="entry.def.id">
             <button
@@ -104,6 +111,7 @@ const toggleArtifact = (artifactId: string, equipped: boolean, owned: boolean): 
             </button>
           </li>
         </ul>
+        <p v-if="artifactError" class="deck__error" aria-live="polite">{{ artifactError }}</p>
       </section>
       <p class="deck__error" aria-live="polite">{{ error }}</p>
       <ul class="deck__grid">
